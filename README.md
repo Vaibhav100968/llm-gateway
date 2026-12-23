@@ -38,22 +38,23 @@ Measured on one laptop against **simulated providers** with fixed delays, so the
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     App["Your app"] -->|"POST /v1/chat/completions"| Auth
 
-    subgraph Gateway["Gateway (Node.js, scales 2 to 6 pods)"]
-        Auth["Auth and<br/>rate limit"] --> Cache{"Cache<br/>hit?"}
-        Cache -->|no| Pool["Worker pool<br/>bounded queue"]
-        Pool --> Router["Router<br/>circuit breaker"]
+    subgraph Gateway["Gateway pods (2 to 6)"]
+        Auth["Auth and rate limit"] --> Cache{"In cache?"}
+        Cache -->|no| Pool["Worker pool"]
+        Pool --> Router["Router and circuit breaker"]
     end
 
-    Cache <--> Redis[("Redis<br/>HNSW index")]
-    Router --> Anthropic
-    Router -.->|fallback| OpenAI
-    Gateway -->|usage events| Kafka[["Kafka"]]
-    Kafka --> Analytics["Analytics<br/>consumer"] --> Dashboard["React<br/>dashboard"]
-    Prometheus -->|scrapes| Gateway
-    Prometheus --> Grafana
+    Cache <--> Redis[("Redis")]
+    Router --> Anthropic["Anthropic"]
+    Router -.->|fallback| OpenAI["OpenAI"]
+    Router -->|usage events| Kafka[["Kafka"]]
+    Kafka --> Analytics["Analytics consumer"]
+    Analytics --> Dashboard["React dashboard"]
+    Router -->|metrics| Prometheus["Prometheus"]
+    Prometheus --> Grafana["Grafana"]
 ```
 
 1. **Check the caller.** API key, then a token bucket kept in Redis so all pods share one count.
