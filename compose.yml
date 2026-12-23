@@ -1,0 +1,76 @@
+# Everything on one machine: docker compose up --build
+# Always uses the mock providers. For real ones add: -f compose.yml -f compose.real.yml
+name: llm-gateway
+services:
+  redis:
+    image: redis:8-alpine
+    command: redis-server --save "" --maxmemory 512mb --maxmemory-policy volatile-lru
+    ports: ["127.0.0.1:6380:6379"]
+    healthcheck: { test: [CMD, redis-cli, ping], interval: 3s, retries: 10 }
+
+  kafka:
+    image: apache/kafka:4.1.0
+    ports: ["127.0.0.1:9094:9094"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,HOST://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,HOST://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_HEAP_OPTS: -Xmx384m -Xms384m
+    healthcheck:
+      test: [CMD-SHELL, "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 5s
+      retries: 20
+
+  mock:
+    build: .
+    image: llm-gateway:local
+    command: node dist/mock/server.js
+    ports: ["127.0.0.1:4000:4000"]
+
+  gateway:
+    image: llm-gateway:local
+    depends_on: { redis: { condition: service_healthy }, kafka: { condition: service_healthy }, mock: { condition: service_started } }
+    ports: ["127.0.0.1:8080:8080"]
+    stop_grace_period: 30s
+    environment:
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: kafka:9092
+      # Fixed on purpose. If these came from your shell, a stray variable could
+      # send test traffic to a real, billed API. compose.real.yml opts in to that.
+      ANTHROPIC_API_KEY: mock
+      OPENAI_API_KEY: mock
+      ANTHROPIC_BASE_URL: http://mock:4000
+      OPENAI_BASE_URL: http://mock:4000/v1
+      GATEWAY_KEYS: ${GATEWAY_KEYS:-demo:sk-demo,loadtest:sk-loadtest:100000}
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+      MAX_CONCURRENCY: ${MAX_CONCURRENCY:-200}
+      MAX_QUEUE: ${MAX_QUEUE:-400}
+
+  analytics:
+    image: llm-gateway:local
+    command: node dist/analytics/main.js
+    depends_on: { redis: { condition: service_healthy }, kafka: { condition: service_healthy } }
+    ports: ["127.0.0.1:8090:8090"]
+    environment: { REDIS_URL: "redis://redis:6379", KAFKA_BROKERS: "kafka:9092" }
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports: ["127.0.0.1:9090:9090"]
+    volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+
+  grafana:
+    image: grafana/grafana:12.2.0
+    ports: ["127.0.0.1:3001:3000"]
+    environment: { GF_AUTH_ANONYMOUS_ENABLED: "true", GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer, GF_AUTH_DISABLE_LOGIN_FORM: "true" }
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro

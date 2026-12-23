@@ -1,0 +1,9 @@
+# Real providers, real money. Keys come from .env. A provider with no key is skipped.
+#   docker compose -f compose.yml -f compose.real.yml up
+services:
+  gateway:
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_BASE_URL: https://api.anthropic.com
+      OPENAI_BASE_URL: https://api.openai.com/v1
