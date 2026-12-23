@@ -93,12 +93,12 @@
    },
    "targets": [
     {
-     "expr": "sum(rate(gateway_requests_total{cache=~\"exact|semantic\",status=\"200\"}[1m])) / sum(rate(gateway_requests_total{status=\"200\"}[1m]))",
+     "expr": "(sum(rate(gateway_requests_total{cache=~\"exact|semantic\",status=\"200\"}[1m])) or vector(0)) / sum(rate(gateway_requests_total{status=\"200\"}[1m]))",
      "legendFormat": "all hits",
      "refId": "A"
     },
     {
-     "expr": "sum(rate(gateway_requests_total{cache=\"semantic\",status=\"200\"}[1m])) / sum(rate(gateway_requests_total{status=\"200\"}[1m]))",
+     "expr": "(sum(rate(gateway_requests_total{cache=\"semantic\",status=\"200\"}[1m])) or vector(0)) / sum(rate(gateway_requests_total{status=\"200\"}[1m]))",
      "legendFormat": "semantic only",
      "refId": "B"
     }
@@ -431,7 +431,7 @@
      "refId": "A"
     },
     {
-     "expr": "sum(rate(gateway_saved_usd_total[5m])) * 3600",
+     "expr": "(sum(rate(gateway_saved_usd_total[5m])) or vector(0)) * 3600",
      "legendFormat": "saved by cache",
      "refId": "B"
     }

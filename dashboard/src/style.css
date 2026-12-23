@@ -19,7 +19,7 @@ h1 { font-size: 20px; } h2 { font-size: 15px; }
 .warn { background: var(--surface); border-radius: 8px; padding: 10px 16px; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
 dt { color: var(--muted); } .tiles dd:nth-of-type(1) { font-size: 28px; font-weight: 600; }
-.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr)); gap: 16px; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; }
 .ranges button { font: inherit; color: var(--muted); background: none; border: 0; padding: 6px 12px; border-radius: 6px; cursor: pointer; }
 .ranges button[aria-pressed="true"] { background: var(--surface); color: var(--text); font-weight: 600; }
 .ranges button:focus-visible { outline: 2px solid var(--series-1); }

@@ -19,5 +19,5 @@ export function usd(v: number): string {
   return `$${v.toFixed(Math.min(8, 1 - Math.floor(Math.log10(v))))}`;
 }
 export const pct = (v: number) => `${(v * 100).toFixed(v > 0 && v < 0.1 ? 1 : 0)}%`;
-export const ms = (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
-export const count = (v: number) => (v >= 10_000 ? `${(v / 1000).toFixed(1)}K` : v.toLocaleString("en-US"));
+export const ms = (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v > 0 && v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
+export const count = (v: number) => (v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 10_000 ? `${(v / 1000).toFixed(1)}K` : v.toLocaleString("en-US"));

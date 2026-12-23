@@ -1,0 +1,71 @@
+apiVersion: v1
+kind: Secret
+metadata: { name: gateway-keys }
+# Placeholders for the mock setup. Never commit real keys here, see README.md.
+stringData:
+  ANTHROPIC_API_KEY: mock
+  OPENAI_API_KEY: mock
+  GATEWAY_KEYS: demo:sk-demo,loadtest:sk-loadtest:100000
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: gateway-config }
+data:
+  REDIS_URL: redis://redis:6379
+  KAFKA_BROKERS: kafka:9092
+  ANTHROPIC_BASE_URL: http://mock:4000
+  OPENAI_BASE_URL: http://mock:4000/v1
+  # Per pod, and set to what one core can stream. Past this a pod must refuse work: a pod
+  # that accepts too much gets too slow to answer its own probes.
+  MAX_CONCURRENCY: "100"
+  MAX_QUEUE: "100"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: gateway }
+spec:
+  # No replica count: the autoscaler owns it, and setting it here would reset it on every apply.
+  selector: { matchLabels: { app: gateway } }
+  strategy: { rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
+  template:
+    metadata: { labels: { app: gateway } }
+    spec:
+      terminationGracePeriodSeconds: 60 # let open streams finish
+      securityContext: { runAsNonRoot: true, runAsUser: 1000 }
+      containers:
+        - name: gateway
+          image: llm-gateway:local
+          imagePullPolicy: Never
+          ports: [{ name: http, containerPort: 8080 }]
+          envFrom: [{ configMapRef: { name: gateway-config } }, { secretRef: { name: gateway-keys } }]
+          # Startup: loading the embedding model takes a moment. The other probes wait for this one.
+          startupProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 2, failureThreshold: 30 }
+          # Readiness: "should I get traffic?" Failing takes the pod out of the Service, nothing more.
+          # Slow must not count as not ready. With a 1s timeout and 1 allowed failure, a busy pod got
+          # pulled, and since the autoscaler skips unready pods it never saw the load and never scaled.
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 3 }
+          # Liveness: "am I stuck?" Failing restarts the pod, so it checks no dependencies. If it
+          # checked Redis, one Redis blip would restart every gateway at once.
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3 }
+          securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi } # the autoscaler's percentage is relative to this cpu request
+            limits: { memory: 768Mi } # no cpu limit: throttling freezes the event loop mid-stream
+---
+apiVersion: v1
+kind: Service
+metadata: { name: gateway }
+spec: { type: NodePort, selector: { app: gateway }, ports: [{ port: 8080, nodePort: 30080 }] }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: gateway }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: gateway }
+  minReplicas: 2 # one can die or be replaced without an outage
+  maxReplicas: 6
+  # wanted pods = ceil(current pods * current cpu / target cpu)
+  metrics: [{ type: Resource, resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } } }]
+  behavior:
+    scaleUp: { stabilizationWindowSeconds: 0, policies: [{ type: Pods, value: 2, periodSeconds: 15 }] }
+    scaleDown: { stabilizationWindowSeconds: 60 } # wait out short dips instead of flapping

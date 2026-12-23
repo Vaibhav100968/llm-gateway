@@ -1,0 +1,9 @@
+# Applied by deploy/up.sh. Lives here because kustomize can't read files above its own folder.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: llm-gateway
+resources: [k8s/infra.yaml, k8s/gateway.yaml, k8s/analytics.yaml, k8s/monitoring.yaml]
+configMapGenerator:
+  - { name: grafana-datasources, files: [grafana/provisioning/datasources/prometheus.yml] }
+  - { name: grafana-providers, files: [grafana/provisioning/dashboards/provider.yml] }
+  - { name: grafana-dashboards, files: [grafana/dashboards/gateway.json] }

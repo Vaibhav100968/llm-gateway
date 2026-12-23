@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: analytics }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: analytics } }
+  template:
+    metadata: { labels: { app: analytics } }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 1000 }
+      containers:
+        - name: analytics
+          image: llm-gateway:local
+          imagePullPolicy: Never
+          command: [node, dist/analytics/main.js]
+          ports: [{ name: http, containerPort: 8090 }]
+          env: [{ name: REDIS_URL, value: "redis://redis:6379" }, { name: KAFKA_BROKERS, value: "kafka:9092" }]
+          readinessProbe: { httpGet: { path: /readyz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, initialDelaySeconds: 10, periodSeconds: 10 }
+          resources: { requests: { cpu: 100m, memory: 128Mi }, limits: { memory: 512Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: analytics }
+spec: { type: NodePort, selector: { app: analytics }, ports: [{ port: 8090, nodePort: 30090 }] }
