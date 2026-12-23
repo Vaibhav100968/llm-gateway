@@ -1,105 +1,175 @@
 # LLM Gateway
 
-A proxy that sits between your apps and LLM providers. It speaks OpenAI's chat completions format, so an app switches over by changing its base URL. Behind that one endpoint it routes between Anthropic and OpenAI, falls back when one fails, answers repeat questions from a cache, and refuses work it can't handle instead of falling over.
+**A drop-in proxy that makes LLM calls faster, cheaper, and harder to break.**
 
+[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](tsconfig.json)
+[![Node.js](https://img.shields.io/badge/Node.js-24-5FA04E?logo=nodedotjs&logoColor=white)](package.json)
+[![Redis](https://img.shields.io/badge/Redis-8-FF4438?logo=redis&logoColor=white)](src/gateway/cache.ts)
+[![Kafka](https://img.shields.io/badge/Kafka-4.1-231F20?logo=apachekafka&logoColor=white)](src/analytics/main.ts)
+[![Kubernetes](https://img.shields.io/badge/Kubernetes-kind-326CE5?logo=kubernetes&logoColor=white)](deploy/k8s)
+[![Prometheus](https://img.shields.io/badge/Prometheus-Grafana-E6522C?logo=prometheus&logoColor=white)](deploy/grafana/dashboards/gateway.json)
+
+---
+
+## Overview
+
+Calling an LLM provider directly means paying again for questions you already answered, waiting on a slow model every time, and going down whenever the provider does.
+
+This gateway sits in between. It speaks OpenAI's chat completions format, so an app switches over by changing its base URL. Behind that one endpoint it routes across Anthropic and OpenAI, caches answers, limits load, streams tokens, and reports what everything costs.
+
+### Key results
+
+| Metric | Result |
+|---|---|
+| Provider tokens saved by caching | **74%** on a repeat-heavy workload |
+| p95 latency, cache hit vs. no cache | **3.1 ms** vs. 1,455 ms |
+| Added p95 time to first token, 250 concurrent streams | **4.6 ms** on one instance |
+| Kubernetes autoscaling under load | 2 to 6 pods, **26,899 streams, 0 failures**, one pod killed mid-test |
+
+Measured on one laptop against **simulated providers** with fixed delays, so these numbers describe the gateway, not real model speed. Method, full tables, and weak spots: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+
+<p align="center">
+  <img src="docs/images/dashboard.png" alt="Dashboard with request count, cache hit rate, p95 latency and spend, charted per model" width="90%">
+  <br><sub>Live dashboard during a simulated outage and overload burst. Spend uses real list prices on mock tokens.</sub>
+</p>
+
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+    App["Your app"] -->|"POST /v1/chat/completions"| Auth
+
+    subgraph Gateway["Gateway (Node.js, scales 2 to 6 pods)"]
+        Auth["Auth and<br/>rate limit"] --> Cache{"Cache<br/>hit?"}
+        Cache -->|no| Pool["Worker pool<br/>bounded queue"]
+        Pool --> Router["Router<br/>circuit breaker"]
+    end
+
+    Cache <--> Redis[("Redis<br/>HNSW index")]
+    Router --> Anthropic
+    Router -.->|fallback| OpenAI
+    Gateway -->|usage events| Kafka[["Kafka"]]
+    Kafka --> Analytics["Analytics<br/>consumer"] --> Dashboard["React<br/>dashboard"]
+    Prometheus -->|scrapes| Gateway
+    Prometheus --> Grafana
 ```
-                       ┌──────────────── gateway (Node, TypeScript) ────────────────┐
-app ── POST /v1/chat ─▶│ auth ▸ rate limit ▸ cache lookup ▸ worker pool ▸ router ───┼─▶ Anthropic
-    ◀── SSE tokens ────│            │              │                      └ fallback ┼─▶ OpenAI
-                       └────────────┼──────────────┼───────────────┬──────────┬──────┘
-                                    └─── Redis ◀───┘               │          └ /metrics ▶ Prometheus ▶ Grafana
-                                           ▲                 usage events
-                                           └── analytics ◀──── Kafka
-                                                   └ dashboard (React)
-```
 
-## Run it
+1. **Check the caller.** API key, then a token bucket kept in Redis so all pods share one count.
+2. **Check the cache.** Exact match first, then the nearest earlier prompt by embedding similarity.
+3. **Take a slot.** Only so many provider calls run at once. A short queue waits, and the rest get a fast `503` with `Retry-After`.
+4. **Route.** Call the chosen model. If it fails or stalls before the first token, retry or switch provider without the client noticing.
+5. **Stream and record.** Tokens go out as they arrive. A usage event goes to Kafka off the request path.
 
-You need Docker. This uses mock providers, so it costs nothing:
+---
+
+## Features
+
+| Area | What it does |
+|---|---|
+| **Routing** | `auto` picks a cheap or a strong model by prompt length, or name one. Each has a backup from the other provider |
+| **Resilience** | One retry, provider fallback, timeouts, circuit breakers. Keeps answering with Redis or Kafka down |
+| **Caching** | Exact and semantic, separate per client. Prompts that differ in a number or a "not" never match |
+| **Load control** | Worker pool, bounded queue, per-client rate limits, slow-reader backpressure |
+| **Streaming** | Server-sent events end to end. If the client leaves, the provider call stops |
+| **Analytics** | Kafka events, a consumer that skips duplicates, live React dashboard for cost, latency, and hit rate |
+| **Operations** | Prometheus metrics, Grafana dashboard, structured logs, health probes, autoscaling, graceful shutdown |
+
+---
+
+## Quick start
+
+You only need Docker. This runs against mock providers, so it needs no API keys and costs nothing:
 
 ```bash
+git clone https://github.com/Vaibhav100968/llm-gateway.git
+cd llm-gateway
 docker compose up --build
 ```
 
-| | |
+Ask it something, twice. The second answer comes from the cache:
+
+```bash
+curl -i localhost:8080/v1/chat/completions \
+  -H 'authorization: Bearer sk-demo' -H 'content-type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"What is a reverse proxy?"}]}'
+```
+
+The `x-gateway-cache` response header says `miss`, then `exact`. Add `"stream": true` to stream.
+
+| Service | URL |
 |---|---|
 | Gateway | http://localhost:8080 |
 | Dashboard | http://localhost:8090 |
 | Grafana | http://localhost:3001 |
 
-```bash
-curl -N localhost:8080/v1/chat/completions -H 'authorization: Bearer sk-demo' -H 'content-type: application/json' \
-  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"What is a reverse proxy?"}]}'
-```
+### Real providers
 
-Response headers say what happened: `x-gateway-cache` (`exact`, `semantic`, `miss`, `bypass`), `x-gateway-provider`, `x-gateway-model`. Send `x-gateway-cache: off` to skip the cache.
-
-**Real providers (costs money).** Copy `.env.example` to `.env`, add one or both keys, then:
+This spends real money. Copy `.env.example` to `.env`, add one or both API keys, then:
 
 ```bash
 docker compose -f compose.yml -f compose.real.yml up --build
 ```
 
-**Kubernetes.** Needs `kind` and `kubectl`. Creates a local cluster, prints its URLs:
+### Kubernetes
+
+Needs [kind](https://kind.sigs.k8s.io) and kubectl. Creates a local cluster and prints its URLs:
 
 ```bash
 deploy/up.sh
 ```
 
-Remove it with `kind delete cluster --name llm-gateway`.
+### Tests
 
-**Tests.** `npm ci && docker compose up -d redis && npm test`. With the full stack up, `bench/smoke.sh --outages` also breaks providers, Redis and Kafka and checks the gateway copes.
+```bash
+npm ci && docker compose up -d redis && npm test
+bench/smoke.sh --outages   # with the full stack up: breaks providers, Redis and Kafka on purpose
+```
 
-## How it behaves
+---
 
-- **Models.** `auto` picks `fast` or, for prompts over 8,000 characters, `smart`. You can also name a model. Each has a backup from the other provider. See `src/shared/catalog.ts`.
-- **Provider fails before the first token.** One retry for blips, then the backup. The client never notices. Five failures in a row open a circuit breaker, so we stop asking for 10 seconds.
-- **Provider fails mid-answer.** The client gets an error event and no `[DONE]`. Half an answer can't be unsent, so there is no silent switch.
-- **Cache.** Exact match first, then nearest neighbour by embedding (MiniLM, run inside the gateway, Redis HNSW index). Everything before the last message must match exactly, clients never see each other's answers, and prompts that differ in a number or a "not" never match.
-- **Overload.** A fixed number of provider calls run at once, a bounded queue waits, and the rest get `503` with `Retry-After` in about a millisecond.
-- **Redis or Kafka down.** Requests still work. You lose caching and rate limiting, or some analytics.
+## Observability
 
-## Measured results
+<p align="center">
+  <img src="docs/images/grafana.png" alt="Grafana dashboard during a provider outage and an overload burst" width="90%">
+</p>
 
-Run on one Apple M5 laptop (10 cores) that also ran the load generator, the mock and other containers. **The provider is a mock** with set timing (400 ms to the first token plus random delay, 60 tokens), so these show what the gateway does, not how fast real models are. Raw output is in `bench/results`.
+Grafana during `bench/demo.sh`, which takes one provider down and then sends more traffic than the gateway accepts.
 
-**Cache** (`bench/run.sh cache`): 3,600 requests at 60/s over about 1,000 real Quora questions in two human wordings each, popularity by Zipf's law. 74% of requests repeat an earlier one word for word.
+---
 
-| | cache off | cache on |
-|---|---|---|
-| Provider calls | 3,600 | 949 |
-| Provider tokens | 267,297 | 70,211 (**-73.7%**) |
-| Median latency | 1,106 ms | 1.2 ms |
-| p95, all requests | 1,455 ms | 1,263 ms |
-| p95, cache hits only | | **3.1 ms** |
+## Repository structure
 
-- The hit rate was 73.6%: 71.1% exact and 2.6% semantic. It depends on how repetitive the traffic is, so expect a different figure on yours.
-- p95 over all requests barely moves, because 26% of them still go to the provider.
+```
+llm-gateway/
+├── src/
+│   ├── gateway/        # HTTP server, router, cache, worker pool, rate limiter, provider adapters
+│   ├── analytics/      # Kafka consumer, per-minute rollups, dashboard API
+│   ├── mock/           # Fake Anthropic and OpenAI servers with switchable outages
+│   └── shared/         # Model prices, routes, event format
+├── dashboard/          # React + Vite dashboard
+├── deploy/
+│   ├── k8s/            # Deployments, Services, probes, autoscaler
+│   ├── grafana/        # Dashboard and data source
+│   └── up.sh           # One-command local cluster
+├── bench/              # Load tests, threshold evaluation, raw results
+├── test/               # Unit and Redis integration tests
+├── docs/
+└── compose.yml
+```
 
-**Streaming** (`bench/run.sh stream`): one gateway container against calling the mock directly, no cache, 40 tokens/s per stream, 5 s warm-up excluded. No stream broke at any level.
+---
 
-| Concurrent streams | added to median first token | added to p95 first token |
-|---|---|---|
-| 100 | 0.9 ms | 2.1 ms |
-| 250 | 0.6 ms | **4.6 ms** |
-| 500 | 5.1 ms | 57 ms |
-| 1,000 | 244 ms | 679 ms |
+## Documentation
 
-**Overload** (`bench/run.sh overload`): 400 users against 100 slots and a queue of 50. 1,297 answers completed with p95 2.1 s. 3,746 refusals, p95 1.8 ms.
+| Doc | What it covers |
+|---|---|
+| **[Architecture](docs/ARCHITECTURE.md)** | Design decisions, what happens in each kind of failure, known gaps |
+| **[Benchmarks](docs/BENCHMARKS.md)** | How each number was measured, full tables, the autoscaling bug and its fix |
 
-**Autoscaling** (`bench/scale.sh`): 300 concurrent streams for two minutes. The cluster went from 2 to 6 pods in about a minute, and one pod was killed on purpose. 26,899 streams completed, 0 broke.
+---
 
-The first try at this failed (`scale-before-fix.*`: 1,536 broken requests, never scaled). The overloaded pod was too slow for its strict readiness probe, so Kubernetes pulled it, and the autoscaler ignores pods that aren't ready. Tolerant probes and a lower limit per pod fixed it.
+## About the author
 
-**Semantic threshold** (`npx tsx bench/threshold.ts`): on 4,000 human-labelled question pairs, 87.7% of matches at our cutoff of 0.95 were labelled the same question. These pairs were picked to be confusable, so normal traffic should do better, but wrong matches are possible.
-
-## Known gaps
-
-- Never run against the real OpenAI or Anthropic APIs. The official SDKs are used, but only against the mock.
-- Semantic hits can be wrong: "compare the Sonoran and Atacama deserts" matched the same question about the Namib. A stronger fix is a second model that checks each match.
-- Text only. Tools, images, JSON mode and `n` get a clear `400`.
-- `temperature` is dropped for Claude models, which no longer accept it.
-- Metrics and logs, but no distributed tracing.
-- Redis and Kafka are single nodes without disks. The worker pool and circuit breakers are per pod, not shared.
-- Two identical requests at the same moment both go to the provider.
-- Usage events can be lost if a gateway pod is killed hard, so don't bill customers from them.
+Built by **Vaibhav** as a hands-on project in distributed systems and backend infrastructure. Feedback welcome: open an issue or reach out on [GitHub](https://github.com/Vaibhav100968).
